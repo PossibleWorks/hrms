@@ -31,7 +31,6 @@ from frappe.utils.background_jobs import enqueue
 
 import erpnext
 from erpnext.accounts.utils import get_fiscal_year
-from erpnext.setup.doctype.employee.employee import get_holiday_list_for_employee
 from erpnext.utilities.transaction_base import TransactionBase
 
 import hrms
@@ -717,15 +716,21 @@ class SalarySlip(TransactionBase):
 		return payment_days
 
 	def get_holidays_for_employee(self, start_date, end_date):
-		holiday_list = get_holiday_list_for_employee(self.employee, as_on=start_date)
-		key = f"{holiday_list}:{start_date}:{end_date}"
-		holiday_dates = frappe.cache().hget(HOLIDAYS_BETWEEN_DATES, key)
+		holidays_by_range = {}
+		uncached_ranges = {}
+		for holiday_list_range in get_holiday_list_ranges_for_employee(self.employee, start_date, end_date):
+			key = "{holiday_list}:{from_date}:{to_date}".format(**holiday_list_range)
+			holidays_by_range[key] = frappe.cache().hget(HOLIDAYS_BETWEEN_DATES, key)
+			if not holidays_by_range[key]:
+				uncached_ranges[key] = [holiday_list_range]
 
-		if not holiday_dates:
-			holiday_dates = get_holiday_dates_between(holiday_list, start_date, end_date)
-			frappe.cache().hset(HOLIDAYS_BETWEEN_DATES, key, holiday_dates)
+		if uncached_ranges:
+			fetched = get_holidays_in_ranges_map(uncached_ranges)
+			for key in uncached_ranges:
+				holidays_by_range[key] = [holiday.holiday_date for holiday in fetched.get(key, [])]
+				frappe.cache().hset(HOLIDAYS_BETWEEN_DATES, key, holidays_by_range[key])
 
-		return holiday_dates
+		return [holiday_date for holidays in holidays_by_range.values() for holiday_date in holidays]
 
 	def get_half_day_holidays_for_employee(self, start_date, end_date):
 		"""Returns holidays marked as half day, they count as half a working day"""
