@@ -2,7 +2,7 @@
 # For license information, please see license.txt
 
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import frappe
 from frappe import _
@@ -12,6 +12,7 @@ from frappe.utils import cint, get_datetime
 from hrms.hr.doctype.shift_assignment.shift_assignment import get_actual_start_end_datetime_of_shift
 from hrms.hr.utils import (
 	get_distance_between_coordinates,
+	is_geolocation_tracking_enabled,
 	set_geolocation_from_coordinates,
 	validate_active_employee,
 )
@@ -94,7 +95,7 @@ class EmployeeCheckin(Document):
 			self.overtime_type = shift_actual_timings.overtime_type or None
 
 	def validate_distance_from_shift_location(self):
-		if not frappe.db.get_single_value("HR Settings", "allow_geolocation_tracking"):
+		if not is_geolocation_tracking_enabled(self.employee):
 			return
 
 		if not (self.latitude or self.longitude):
@@ -116,31 +117,66 @@ class EmployeeCheckin(Document):
 		if not assignment_locations:
 			return
 
-		checkin_radius, latitude, longitude = frappe.db.get_value(
-			"Shift Location", assignment_locations[0], ["checkin_radius", "latitude", "longitude"]
-		)
-		if checkin_radius <= 0:
+		shift_location_name = assignment_locations[0]
+		shift_location = frappe.get_doc("Shift Location", shift_location_name)
+
+		# Build list of all zones to check: primary zone + additional zones
+		zones = []
+		if shift_location.checkin_radius and shift_location.checkin_radius > 0:
+			zones.append({
+				"label": shift_location.location_name or shift_location_name,
+				"latitude": shift_location.latitude,
+				"longitude": shift_location.longitude,
+				"checkin_radius": shift_location.checkin_radius,
+			})
+
+		for zone in shift_location.get("custom_additional_zones") or []:
+			if zone.checkin_radius and zone.checkin_radius > 0 and zone.latitude and zone.longitude:
+				zones.append({
+					"label": zone.label or zone.name,
+					"latitude": zone.latitude,
+					"longitude": zone.longitude,
+					"checkin_radius": zone.checkin_radius,
+				})
+
+		if not zones:
 			return
 
-		distance = get_distance_between_coordinates(latitude, longitude, self.latitude, self.longitude)
-		if distance > checkin_radius:
-			frappe.throw(
-				_("You must be within {0} meters of your shift location to check in.").format(checkin_radius),
-				exc=CheckinRadiusExceededError,
-			)
+		# Allow check-in if within radius of ANY zone; track closest for error message
+		min_distance = None
+		closest_zone = None
+		for zone in zones:
+			distance = round(get_distance_between_coordinates(
+				zone["latitude"], zone["longitude"], self.latitude, self.longitude
+			))
+			if distance <= zone["checkin_radius"]:
+				return
+			if min_distance is None or distance < min_distance:
+				min_distance = distance
+				closest_zone = zone
+
+		# Outside all zones — tell employee how far they are and how much closer they need to move
+		need_to_move = min_distance - closest_zone["checkin_radius"]
+		frappe.throw(
+			_(
+				"You are {0}m away from the nearest check-in zone (allowed radius: {1}m). "
+				"Move {2}m closer to check in."
+			).format(min_distance, closest_zone["checkin_radius"], need_to_move),
+			exc=CheckinRadiusExceededError,
+		)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def add_log_based_on_employee_field(
-	employee_field_value,
-	timestamp,
-	device_id=None,
-	log_type=None,
-	skip_auto_attendance=0,
-	employee_fieldname="attendance_device_id",
-	latitude=None,
-	longitude=None,
-):
+	employee_field_value: str | int,
+	timestamp: str | datetime,
+	device_id: str | int | None = None,
+	log_type: str | None = None,
+	skip_auto_attendance: str | bool | int = 0,
+	employee_fieldname: str = "attendance_device_id",
+	latitude: str | float | None = None,
+	longitude: str | float | None = None,
+) -> Document:
 	"""Finds the relevant Employee using the employee field value and creates a Employee Checkin.
 
 	:param employee_field_value: The value to look for in employee field.
@@ -155,6 +191,12 @@ def add_log_based_on_employee_field(
 
 	if not employee_field_value or not timestamp:
 		frappe.throw(_("'employee_field_value' and 'timestamp' are required."))
+
+	allowed_employee_fieldnames = {"name", "employee", "attendance_device_id"}
+	if employee_fieldname not in allowed_employee_fieldnames:
+		frappe.throw(
+			_("'employee_fieldname' must be one of {0}.").format(", ".join(allowed_employee_fieldnames))
+		)
 
 	employee = frappe.db.get_values(
 		"Employee",
@@ -186,7 +228,7 @@ def add_log_based_on_employee_field(
 	return doc
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def bulk_fetch_shift(checkins: list[str] | str) -> None:
 	if isinstance(checkins, str):
 		checkins = frappe.json.loads(checkins)
@@ -198,17 +240,17 @@ def bulk_fetch_shift(checkins: list[str] | str) -> None:
 
 
 def mark_attendance_and_link_log(
-	logs,
-	attendance_status,
-	attendance_date,
-	working_hours=None,
-	late_entry=False,
-	early_exit=False,
-	in_time=None,
-	out_time=None,
-	shift=None,
-	overtime_type=None,
-):
+	logs: list[Document],
+	attendance_status: str,
+	attendance_date: str | date,
+	working_hours: float | None = None,
+	late_entry: int | bool = False,
+	early_exit: int | bool = False,
+	in_time: datetime | None = None,
+	out_time: datetime | None = None,
+	shift: str | None = None,
+	overtime_type: str | None = None,
+) -> Document | None:
 	"""Creates an attendance and links the attendance to the Employee Checkin.
 	Note: If attendance is already present for the given date, the logs are marked as skipped and no exception is thrown.
 

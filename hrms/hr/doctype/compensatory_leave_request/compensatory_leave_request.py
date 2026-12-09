@@ -27,7 +27,36 @@ class CompensatoryLeaveRequest(Document):
 				frappe.throw(_("Half Day Date is mandatory"))
 			if not getdate(self.work_from_date) <= getdate(self.half_day_date) <= getdate(self.work_end_date):
 				frappe.throw(_("Half Day Date should be in between Work From Date and Work End Date"))
-		validate_overlap(self, self.work_from_date, self.work_end_date)
+		existing_clr = frappe.db.sql(
+			"""
+			SELECT docstatus FROM `tabCompensatory Leave Request`
+			WHERE name != %s
+			AND employee = %s
+			AND docstatus < 2
+			AND (
+				work_from_date BETWEEN %s AND %s
+				OR work_end_date BETWEEN %s AND %s
+				OR (work_from_date < %s AND work_end_date > %s)
+			)
+			ORDER BY docstatus DESC
+			LIMIT 1
+			""",
+			(
+				self.name or "New Compensatory Leave Request",
+				self.employee,
+				self.work_from_date, self.work_end_date,
+				self.work_from_date, self.work_end_date,
+				self.work_from_date, self.work_end_date,
+			),
+		)
+		if existing_clr:
+			date_str = frappe.bold(frappe.format(self.work_from_date, {"fieldtype": "Date"}))
+			if existing_clr[0][0] == 1:
+				frappe.throw(_("Compensatory request already approved for {0}.").format(date_str))
+			else:
+				frappe.throw(_("Compensatory request already exists for {0}.").format(date_str))
+		else:
+			validate_overlap(self, self.work_from_date, self.work_end_date)
 		self.validate_holidays()
 		self.validate_attendance()
 		if not self.leave_type:
@@ -50,12 +79,12 @@ class CompensatoryLeaveRequest(Document):
 		if half_days and (not self.half_day or getdate(self.half_day_date) not in half_days):
 			frappe.throw(
 				_(
-					"You were only present for Half Day on {}. Cannot apply for a full day compensatory leave"
+					"You were only present for Half Day on {}. Cannot apply for a full day compensatory request"
 				).format(", ".join([frappe.bold(format_date(half_day)) for half_day in half_days]))
 			)
 
 		if len(attendance_records) < date_diff(self.work_end_date, self.work_from_date) + 1:
-			frappe.throw(_("You are not present all day(s) between compensatory leave request days"))
+			frappe.throw(_("You are not present all day(s) between compensatory request days"))
 
 	def validate_holidays(self):
 		holidays = get_holiday_dates_for_employee(self.employee, self.work_from_date, self.work_end_date)
@@ -94,7 +123,7 @@ class CompensatoryLeaveRequest(Document):
 			self.db_set("leave_allocation", leave_allocation.name)
 		else:
 			comp_leave_valid_from = frappe.bold(format_date(comp_leave_valid_from))
-			msg = _("This compensatory leave will be applicable from {0}.").format(comp_leave_valid_from)
+			msg = _("This compensatory request will be applicable from {0}.").format(comp_leave_valid_from)
 			msg += " " + _(
 				"Currently, there is no {0} leave period for this date to create/update leave allocation."
 			).format(frappe.bold(_("active")))
